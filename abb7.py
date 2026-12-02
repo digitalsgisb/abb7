@@ -9,6 +9,8 @@ import paho.mqtt.client as mqtt
 import requests
 #dell and afiq was here
 from abb7_downtime_session import empty_session, transition as downtime_transition
+from abb7_downtime_session import pause as pause_downtime, resume as resume_downtime, derived_mode
+import abb7_rest_schedule as rest_schedule
 import abb7_hourly_plan as hourly_plan
 
 from abb7_persistence import ABB7OutboxSender, ABB7SQLiteStore
@@ -93,6 +95,8 @@ MQTT_TOPIC_ADJUST_COUNT = "nodered/adjust_count"
 # Smart Checksheet only (password checked there): end the active shift now and start a new one.
 # Deliberately not nodered/endshift, so the Node-RED OEE flow is not reset a second time.
 MQTT_TOPIC_SHIFT_OVERRIDE = "checksheet/shift_override"
+# Smart Checksheet only: the running shift's fixed rest times. The Pi rests by its own clock (abb7_rest_schedule.py).
+MQTT_TOPIC_REST_SCHEDULE = "checksheet/rest_schedule"
 
 # Live PRS dashboard topics
 MQTT_TOPIC_LIVE_HOURLY = "smartchecksheet/hourly"
@@ -144,6 +148,9 @@ shift_entry_window_started_at = None
 shift_entry_window_ends_at = None
 pending_shift_form = None
 downtime_session = empty_session()
+# Fixed rest: the schedule from the checksheet and the rest under way.
+rest_schedule_data = None
+rest_state = rest_schedule.empty_rest()
 shift_state_lock = threading.RLock()
 last_production_day = (datetime.now() - timedelta(hours=PRODUCTION_DAY_BOUNDARY_HOUR)).date()
 
@@ -222,6 +229,8 @@ def build_runtime_snapshot():
         "current_shift": dict(current_shift),
         "pending_shift_form": pending_shift_form,
         "downtime_session": downtime_session,
+        "rest_schedule": rest_schedule_data,
+        "rest_state": rest_state,
         "current_mode": current_mode,
         "current_status": current_status,
         "last_sent_hour": last_sent_hour,
@@ -334,6 +343,7 @@ def restore_runtime_state():
     global last_sent_hour, current_shift, pending_shift_form, downtime_session
     global sensor_blocked, force_delay, recovered_from_sqlite
     global shift_entry_window_started_at, shift_entry_window_ends_at
+    global rest_schedule_data, rest_state
 
     if persistence_store is None:
         return False
@@ -350,6 +360,8 @@ def restore_runtime_state():
         return False
 
     downtime_session = snapshot.get("downtime_session") or empty_session()
+    rest_schedule_data = snapshot.get("rest_schedule") if isinstance(snapshot.get("rest_schedule"), dict) else None
+    rest_state = snapshot.get("rest_state") if isinstance(snapshot.get("rest_state"), dict) else rest_schedule.empty_rest()
     pending_shift_form = snapshot.get("pending_shift_form")
     if not isinstance(pending_shift_form, dict):
         pending_shift_form = None
@@ -488,7 +500,8 @@ def expire_shift_entry_window(moment=None):
 
 
 def reset_shift_data(save_checkpoint=True):
-    global current_shift, current_mode
+    global current_shift, current_mode, rest_state
+    rest_state = rest_schedule.empty_rest()
     if globals().get("downtime_session", {}).get("status") in {"running", "stopped"}:
         process_downtime_command({"action": "shift_end"}, automatic=True)
     current_mode = "NORMAL"
@@ -817,7 +830,8 @@ def on_connect(client, userdata, flags, rc):
                       (MQTT_TOPIC_NR_REJECT, 0), (MQTT_TOPIC_NR_DOWNTIME, 0), 
                       (MQTT_TOPIC_NR_ENDSHIFT, 0), (MQTT_TOPIC_MODE, 0),
                       (MQTT_TOPIC_PARAM_CONDITION, 0),
-                      (MQTT_TOPIC_ADJUST_COUNT, 0), (MQTT_TOPIC_SHIFT_OVERRIDE, 0), ("nodered/downtime_session", 1)]) # <--- ADDED SUBSCRIPTION HERE
+                      (MQTT_TOPIC_ADJUST_COUNT, 0), (MQTT_TOPIC_SHIFT_OVERRIDE, 0), ("nodered/downtime_session", 1),
+                      (MQTT_TOPIC_REST_SCHEDULE, 1)]) # <--- ADDED SUBSCRIPTION HERE
     client.publish(
         MQTT_TOPIC_STATUS,
         json.dumps({
@@ -1084,7 +1098,8 @@ def advance_shift_schedule(moment=None):
 def record_downtime(data):
     global current_mode, force_delay
     print(f"\n[MQTT EVENT] Downtime Data Received")
-    if current_mode != MODE_NORMAL:
+    # Logged during rest: the line stays in rest (after_rest_mode() then gives Normal).
+    if current_mode != MODE_NORMAL and not rest_state.get("active"):
         print(f"\n[STATE CHANGE] Downtime logged. Auto-reverting mode: {current_mode} -> {MODE_NORMAL}")
         current_mode = MODE_NORMAL
         force_delay = True # TRIGGER: Auto-skip loading on next product detection
@@ -1124,11 +1139,16 @@ def process_downtime_command(command, automatic=False):
                   "event": None, "log": None, "error": "", "command_id": command.get("command_id"),
                   "client": command.get("client")}
         try:
+            if not automatic and rest_state.get("active") and command.get("action") == "start":
+                raise ValueError("Rest time now. Start the timer after rest.")
+            if not automatic and command.get("action") == "mode" and rest_schedule.holds_schedule(rest_schedule_data, current_shift.get("shift_id")):
+                raise ValueError("Rest starts and ends by itself at the fixed rest times.")
             updated, effects = downtime_transition(downtime_session, command, now_ms,
                                                     current_shift.get("shift_id", "NO PROD"), automatic)
             # Model Change mode no longer closes the hourly row: the model/lot change itself does (close_segment_for_setup).
             downtime_session = updated
-            if effects["mode"] is not None:
+            # Stopped or logged during rest: the line stays in rest; after_rest_mode() decides what follows.
+            if effects["mode"] is not None and not rest_state.get("active"):
                 current_mode = effects["mode"]
                 if current_mode == MODE_NORMAL:
                     force_delay = True
@@ -1150,9 +1170,53 @@ def process_downtime_command(command, automatic=False):
         return result
 
 
+def after_rest_mode():
+    if current_shift.get("shift_id") != "NO PROD" and downtime_session.get("status") == "running":
+        return derived_mode(downtime_session.get("data") or {})
+    return MODE_NORMAL
+
+
+def apply_rest_schedule(now_ms=None):
+    """Start or end fixed rest by the clock. A running downtime timer pauses for the rest and goes on after it."""
+    global rest_state, current_mode, downtime_session, force_delay
+    with shift_state_lock:
+        now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        rest_state, change = rest_schedule.rest_step(rest_state, rest_schedule_data, current_shift.get("shift_id", "NO PROD"), now_ms)
+        if change == "start":
+            downtime_session = pause_downtime(downtime_session, now_ms)
+            print(f"\n[REST] Fixed rest started: {current_mode} -> {MODE_REST} until {datetime.fromtimestamp(rest_state['end_ms'] / 1000).strftime('%H:%M')}")
+            current_mode = MODE_REST
+            checkpoint_runtime_state(force=True, reason="fixed rest started")
+        elif change == "end":
+            # Back to the timer's own mode (Down, Planned Stop, Model Change) while it still runs, else Normal.
+            current_mode = after_rest_mode()
+            if downtime_session.get("status") == "running":
+                downtime_session = resume_downtime(downtime_session, now_ms)
+            if current_mode == MODE_NORMAL:
+                force_delay = True
+            print(f"\n[REST] Fixed rest ended: back to {current_mode}")
+            checkpoint_runtime_state(force=True, reason="fixed rest ended")
+
+
+def receive_rest_schedule(data):
+    global rest_schedule_data
+    try:
+        parsed = rest_schedule.parse_schedule(data, LINE_CODE)
+    except ValueError as exc:
+        print(f"[REST] Schedule ignored: {exc}")
+        return False
+    with shift_state_lock:
+        if rest_schedule_data != parsed:
+            rest_schedule_data = parsed
+            print(f"[REST] Schedule {parsed['schedule_id']} for {parsed['shift_id']}: " + ", ".join(
+                f"{datetime.fromtimestamp(a / 1000).strftime('%H:%M')}-{datetime.fromtimestamp(b / 1000).strftime('%H:%M')}" for a, b in parsed["windows"]))
+            checkpoint_runtime_state(force=True, reason="rest schedule")
+    return True
+
+
 def finish_due_downtime():
     with shift_state_lock:
-        if downtime_session.get("status") == "running" and downtime_session.get("target_ms") is not None:
+        if downtime_session.get("status") == "running" and downtime_session.get("paused_at") is None and downtime_session.get("target_ms") is not None:
             if time.time() * 1000 >= downtime_session["target_ms"]:
                 process_downtime_command({"action": "expire"}, automatic=True)
 
@@ -1308,7 +1372,13 @@ def on_message(client, userdata, msg):
             else:
                 checkpoint_runtime_state(force=True, reason="parameters without active shift")
 
+        elif topic == MQTT_TOPIC_REST_SCHEDULE and is_json:
+            receive_rest_schedule(data)
+
         elif topic == MQTT_TOPIC_MODE:
+            if rest_state.get("active") or rest_schedule.holds_schedule(rest_schedule_data, current_shift.get("shift_id")) and str(data).upper() in (MODE_REST, MODE_NORMAL):
+                print("[MODE WARNING] Rest is automatic at the fixed rest times; mode command ignored.")
+                return
             if downtime_session.get("status") == "running":
                 print("[MODE WARNING] Stop the shared downtime timer before changing mode.")
                 return
@@ -1462,6 +1532,10 @@ def publish_live_data():
         "scheduled_start_at": current_shift.get("scheduled_start_at"),
         "pending_shift": pending_shift_form,
         "downtime_session": downtime_session,
+        "rest_schedule_id": rest_schedule_data.get("schedule_id") if rest_schedule.holds_schedule(rest_schedule_data, current_shift["shift_id"]) else None,
+        "rest_active": bool(rest_state.get("active")),
+        "rest_end_ms": rest_state.get("end_ms"),
+        "rest_resume_mode": after_rest_mode() if rest_state.get("active") else None,
         "server_ms": int(time.time() * 1000),
         "persistence_enabled": persistence_store is not None,
         "supervisor": current_shift["supervisor"],
@@ -1550,6 +1624,7 @@ try:
             continue
 
         finish_due_downtime()
+        apply_rest_schedule()
 
         # 1.6 Check for Standard Hourly Push (at minute 00)
         if (
@@ -1578,9 +1653,11 @@ try:
             real_operating_time += production_loop_delta
             total_real_operating_time += production_loop_delta
 
-        if current_mode == MODE_NORMAL:
+        # Fixed rest: pieces made during REST still count (operating, loading and delay time stay frozen).
+        if current_mode in (MODE_NORMAL, MODE_REST):
             # ---> NEW: Accumulate time for the batch average
-            batch_run_time += production_loop_delta
+            if current_mode == MODE_NORMAL:
+                batch_run_time += production_loop_delta
             
             # Non-blocking 2-second sensor stabilization.
             instant_state = 0 if GPIO.input(SENSOR_PIN) == 1 else 1
@@ -1612,25 +1689,27 @@ try:
                     print(f"\n[SENSOR] Product Detected! Hourly: {hourly_output} | Total (Model): {total_output} | Total (Shift): {shift_total_output} | Avg Cycle: {current_cycle_time:.2f}m")
                 
                 # --- APPLY FORCE DELAY FLAG ---
-                if force_delay:
+                if force_delay and current_mode == MODE_NORMAL:
                     blockage_start_time = current_time - 95  # Backdate it so it's instantly > 90s
                     force_delay = False
                 # ------------------------------
                 
                 duration = current_time - blockage_start_time
-                if duration < 90:
-                    current_status = STATUS_LOADING
-                    loading_time += production_loop_delta
-                else:
-                    current_status = STATUS_DELAY
-                    delay_time += production_loop_delta
+                if current_mode == MODE_NORMAL:
+                    if duration < 90:
+                        current_status = STATUS_LOADING
+                        loading_time += production_loop_delta
+                    else:
+                        current_status = STATUS_DELAY
+                        delay_time += production_loop_delta
 
             else: # UNBLOCKED
                 sensor_blocked = False
-                current_status = STATUS_RUN
-                run_time += production_loop_delta
+                if current_mode == MODE_NORMAL:
+                    current_status = STATUS_RUN
+                    run_time += production_loop_delta
 
-        else:
+        if current_mode != MODE_NORMAL:
             # Handle non-normal modes
             if current_mode == MODE_DOWN:
                 current_status = STATUS_DOWN

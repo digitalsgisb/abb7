@@ -133,6 +133,7 @@ class SharedDowntimeTests(unittest.TestCase):
                       mqtt_client=SimpleNamespace(publish=lambda topic, data, **kw: published.append(json.loads(data))),
                       get_hour_slot=lambda: "8.00-9.00", shift_total_output=8)
             ns.setdefault("hourly_plan_state", {"planned_lost": 0.0, "segment_started_at": None})
+            ns.update({k: v for k, v in {"rest_schedule": __import__("abb7_rest_schedule"), "rest_state": __import__("abb7_rest_schedule").empty_rest(), "rest_schedule_data": None}.items() if k not in ns})
             exec(compile(ast.Module(body=functions, type_ignores=[]), SCRIPT_PATH, "exec"), ns)
             try:
                 started = ns["process_downtime_command"]({"action": "start", "revision": 0,
